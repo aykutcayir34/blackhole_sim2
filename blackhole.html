@@ -1,0 +1,301 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Black Hole – Gravitational Lensing</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body { background: #000; overflow: hidden; }
+    canvas { display: block; }
+    #hint {
+      position: fixed; bottom: 16px; left: 0; right: 0;
+      text-align: center; color: rgba(255,255,255,.28);
+      font: 13px/1 monospace; pointer-events: none; user-select: none;
+    }
+  </style>
+</head>
+<body>
+<div id="hint">drag to orbit &nbsp;·&nbsp; scroll to zoom</div>
+<script src="https://cdn.jsdelivr.net/npm/three@0.158.0/build/three.min.js"></script>
+<script>
+const PR = Math.min(devicePixelRatio, 1.5);
+const renderer = new THREE.WebGLRenderer({ antialias: false });
+renderer.setPixelRatio(PR);
+renderer.setSize(innerWidth, innerHeight);
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+const ortho  = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+
+const U = {
+  uRes:    { value: new THREE.Vector2(innerWidth * PR, innerHeight * PR) },
+  uCamPos: { value: new THREE.Vector3() },
+  uRight:  { value: new THREE.Vector3() },
+  uUp:     { value: new THREE.Vector3() },
+  uFwd:    { value: new THREE.Vector3() },
+  uTime:   { value: 0 },
+};
+
+/* ─── Vertex shader ──────────────────────────────────────────────────── */
+const VERT = `
+attribute vec3 position;
+void main() { gl_Position = vec4(position, 1.0); }
+`;
+
+/* ─── Fragment shader ────────────────────────────────────────────────── */
+const FRAG = `
+precision highp float;
+uniform vec2  uRes;
+uniform vec3  uCamPos, uRight, uUp, uFwd;
+uniform float uTime;
+
+#define PI    3.141592653589793
+#define RS    1.0    /* Schwarzschild radius                         */
+#define M     0.5    /* mass in G=c=1 units  (RS = 2M)              */
+#define ISCO  3.0    /* innermost stable circular orbit = 3·RS      */
+#define ROUT  14.0   /* outer accretion disk radius                  */
+#define NSTEP 800
+
+/* ── hash ─────────────────────────────────────────────────────────── */
+float hash2(vec2 p) {
+  p = fract(p * vec2(127.1, 311.7));
+  p += dot(p, p + 19.19);
+  return fract(p.x * p.y);
+}
+
+/* ── Planckian locus (Tanner Helland approximation, T in Kelvin) ─── */
+vec3 bb(float T) {
+  T = clamp(T / 100.0, 10.0, 300.0);
+  float r = (T <= 66.0) ? 1.0
+            : clamp(329.699 * pow(T - 60.0, -0.1332) / 255.0, 0.0, 1.0);
+  float g = (T <= 66.0)
+            ? clamp((99.471 * log(T) - 161.120) / 255.0, 0.0, 1.0)
+            : clamp((288.122 * pow(T - 60.0, -0.0755)) / 255.0, 0.0, 1.0);
+  float b = (T >= 66.0) ? 1.0
+           :(T <= 19.0) ? 0.0
+           : clamp((138.518 * log(T - 10.0) - 305.045) / 255.0, 0.0, 1.0);
+  return vec3(r, g, b);
+}
+
+/* ── Procedural star field ─────────────────────────────────────────── */
+vec3 sky(vec3 d) {
+  vec3  col   = vec3(0.0);
+  float phi   = atan(d.z, d.x) / (2.0 * PI) + 0.5;
+  float theta = acos(clamp(d.y, -1.0, 1.0)) / PI;
+  vec2  uv    = vec2(phi, theta);
+
+  for (int k = 0; k < 5; k++) {
+    float s  = pow(2.0, float(k)) * 260.0;
+    vec2  id = floor(uv * s);
+    vec2  f  = fract(uv * s);
+    for (int dy = 0; dy <= 1; dy++)
+    for (int dx = 0; dx <= 1; dx++) {
+      vec2  nb = id + vec2(float(dx), float(dy));
+      float h1 = hash2(nb + float(k) * 11.3);
+      if (h1 > 0.983) {
+        float h2   = hash2(nb + float(k) * 7.1 + 50.0);
+        float dist = length(f - vec2(float(dx), float(dy))
+                           - vec2(h1, fract(h1 * 6.3)) + 0.5);
+        float glow = exp(-dist * dist * s * 0.6) * (0.2 + h2 * 0.8);
+        col += bb((3000.0 + h2 * 17000.0) * 100.0) * glow;
+      }
+    }
+  }
+
+  /* Milky Way diffuse band */
+  float mw = exp(-abs(d.y) * 5.5) * 0.1
+           * (0.5 + 0.5 * hash2(vec2(phi * 25.0, 0.5)));
+  col += vec3(0.55, 0.65, 0.90) * mw;
+  return col;
+}
+
+/* ── Accretion disk colour ─────────────────────────────────────────── */
+/*
+ * Disk lies in the y=0 plane, prograde orbit (counter-clockwise from +y).
+ * Temperature: power-law approximation to Novikov-Thorne profile.
+ * Doppler+beaming: relativistic Keplerian velocity, δ = 1/(γ(1-β cosα)).
+ * Observed intensity ∝ δ⁴, observed temperature ∝ δ·T_rest.
+ */
+vec3 disk(vec3 pos, vec3 vel) {
+  float r = length(pos.xz);
+  if (r < ISCO || r > ROUT) return vec3(0.0);
+
+  float t  = clamp((r - ISCO) / (ROUT - ISCO), 0.0, 1.0);
+
+  /* Rest-frame temperature (peaks near ISCO, falls off outward) */
+  float T = 14000.0 * pow(ISCO / r, 0.65);
+
+  /* Keplerian orbital speed in Schwarzschild (natural units) */
+  float vk  = clamp(sqrt(M / r), 0.0, 0.87);
+  /* Prograde tangent direction (counter-clockwise when viewed from +y) */
+  vec3  vd  = normalize(cross(vec3(0.0, 1.0, 0.0),
+                              normalize(pos * vec3(1.0, 0.0, 1.0))));
+
+  /* Relativistic Doppler factor: δ = 1 / (γ (1 − β cosα))
+     cosα > 0  → gas approaching camera → blueshift, δ > 1, brighter
+     cosα < 0  → gas receding          → redshift,  δ < 1, dimmer      */
+  float cosA = dot(normalize(-vel), vd);
+  float gm   = 1.0 / sqrt(1.0 - vk * vk);
+  float dp   = 1.0 / (gm * (1.0 - vk * cosA));
+
+  vec3  col    = bb(T * dp * 100.0) * pow(dp, 4.0);
+
+  /* Radial brightness: bright near ISCO, dim at outer edge */
+  float bright = (1.0 - t * t) * (ISCO / r) * 3.0 + exp(-t * 5.0) * 2.0;
+
+  /* Turbulence that co-rotates with the Keplerian flow */
+  float ang   = atan(pos.z, pos.x);
+  float omega = sqrt(M) / pow(r, 1.5);
+  float turb  = 0.75 + 0.25 * sin(ang * 7.0 - omega * uTime * 40.0 + r * 0.6);
+
+  return col * bright * turb;
+}
+
+/* ── Ray march ─────────────────────────────────────────────────────── */
+/*
+ * Schwarzschild null-geodesic approximation (3-D):
+ *   a = −1.5 · RS · |v|² / r³ · r̂
+ * Places the photon sphere at r = 1.5·RS (exact Schwarzschild value).
+ * Asymptotic deflection angle ≈ 3·RS/b (correct value is 2·RS/b;
+ * the ~50 % over-deflection is acceptable for a visual simulation).
+ */
+vec3 trace(vec3 ro, vec3 rd) {
+  vec3  pos  = ro;
+  vec3  vel  = rd;
+  float prevY = ro.y;
+
+  for (int i = 0; i < NSTEP; i++) {
+    float r  = length(pos);
+
+    if (r < RS * 1.03) return vec3(0.0);   /* absorbed by horizon      */
+    if (r > 80.0)      return sky(normalize(vel)); /* escaped            */
+
+    /* Disk crossing detection (y = 0 plane within disk annulus) */
+    float rc = length(pos.xz);
+    if (rc > ISCO && rc < ROUT) {
+      if (prevY * pos.y <= 0.0 || abs(pos.y) < 0.08)
+        return disk(pos, vel);
+    }
+
+    /* Adaptive step: fine near horizon, coarse far away */
+    float dt = clamp(0.03 * (r - RS + 0.1), 0.008, 0.50);
+
+    prevY = pos.y;
+
+    /* Geodesic deflection */
+    float r3  = r * r * r;
+    vec3  acc = (-1.5 * RS * dot(vel, vel) / r3) * pos;
+    vel += acc * dt;
+    pos += vel * dt;
+  }
+
+  return sky(normalize(vel));
+}
+
+/* ── Entry point ───────────────────────────────────────────────────── */
+void main() {
+  vec2 uv = (gl_FragCoord.xy / uRes - 0.5);
+  uv.x   *= uRes.x / uRes.y;
+
+  vec3 rd  = normalize(uFwd * 1.4 + uRight * uv.x + uUp * uv.y);
+  vec3 col = trace(uCamPos, rd);
+
+  /* ACES filmic tone mapping */
+  col = max(col, vec3(0.0));
+  col = (col * (2.51 * col + 0.03)) / (col * (2.43 * col + 0.59) + 0.14);
+  col = clamp(col, 0.0, 1.0);
+
+  /* Gamma correction */
+  col = pow(col, vec3(1.0 / 2.2));
+
+  gl_FragColor = vec4(col, 1.0);
+}
+`;
+
+/* ─── Mesh ───────────────────────────────────────────────────────────── */
+scene.add(new THREE.Mesh(
+  new THREE.PlaneGeometry(2, 2),
+  new THREE.RawShaderMaterial({ uniforms: U, vertexShader: VERT, fragmentShader: FRAG })
+));
+
+/* ─── Camera orbit state ─────────────────────────────────────────────── */
+let theta = 0.30;               // azimuth
+let phi   = Math.PI * 0.22;     // polar (~40° from equatorial)
+let dist  = 12.0;               // distance from BH in Schwarzschild radii
+
+function syncCamera() {
+  const sp = Math.sin(phi), cp = Math.cos(phi);
+  const st = Math.sin(theta),  ct = Math.cos(theta);
+  const p  = new THREE.Vector3(dist * sp * ct, dist * cp, dist * sp * st);
+  const f  = p.clone().negate().normalize();
+  const r  = f.clone().cross(new THREE.Vector3(0, 1, 0)).normalize();
+  const u  = r.clone().cross(f).normalize();
+  U.uCamPos.value.copy(p);
+  U.uRight.value.copy(r);
+  U.uUp.value.copy(u);
+  U.uFwd.value.copy(f);
+}
+syncCamera();
+
+/* ─── Mouse controls ─────────────────────────────────────────────────── */
+const el = renderer.domElement;
+let dragging = false, lx = 0, ly = 0;
+
+el.addEventListener('mousedown', e => {
+  dragging = true; lx = e.clientX; ly = e.clientY;
+});
+window.addEventListener('mouseup',   () => { dragging = false; });
+window.addEventListener('mousemove', e => {
+  if (!dragging) return;
+  theta -= (e.clientX - lx) * 0.005;
+  phi    = Math.max(0.04, Math.min(Math.PI * 0.96, phi - (e.clientY - ly) * 0.005));
+  lx = e.clientX; ly = e.clientY;
+  syncCamera();
+});
+el.addEventListener('wheel', e => {
+  dist = Math.max(3, Math.min(40, dist * (1 + e.deltaY * 0.001)));
+  syncCamera();
+}, { passive: true });
+
+/* ─── Touch controls ─────────────────────────────────────────────────── */
+let lastPinch = null;
+el.addEventListener('touchstart', e => {
+  if (e.touches.length === 1) { dragging = true; lx = e.touches[0].clientX; ly = e.touches[0].clientY; }
+  if (e.touches.length === 2)
+    lastPinch = Math.hypot(e.touches[0].clientX - e.touches[1].clientX,
+                           e.touches[0].clientY - e.touches[1].clientY);
+}, { passive: true });
+el.addEventListener('touchend', () => { dragging = false; lastPinch = null; }, { passive: true });
+el.addEventListener('touchmove', e => {
+  e.preventDefault();
+  if (e.touches.length === 1 && dragging) {
+    theta -= (e.touches[0].clientX - lx) * 0.005;
+    phi    = Math.max(0.04, Math.min(Math.PI * 0.96, phi - (e.touches[0].clientY - ly) * 0.005));
+    lx = e.touches[0].clientX; ly = e.touches[0].clientY;
+    syncCamera();
+  }
+  if (e.touches.length === 2 && lastPinch !== null) {
+    const d = Math.hypot(e.touches[0].clientX - e.touches[1].clientX,
+                         e.touches[0].clientY - e.touches[1].clientY);
+    dist = Math.max(3, Math.min(40, dist * lastPinch / d));
+    lastPinch = d;
+    syncCamera();
+  }
+}, { passive: false });
+
+/* ─── Resize ─────────────────────────────────────────────────────────── */
+window.addEventListener('resize', () => {
+  renderer.setSize(innerWidth, innerHeight);
+  U.uRes.value.set(innerWidth * PR, innerHeight * PR);
+});
+
+/* ─── Render loop ────────────────────────────────────────────────────── */
+const t0 = performance.now();
+(function loop() {
+  requestAnimationFrame(loop);
+  U.uTime.value = (performance.now() - t0) * 0.001;
+  renderer.render(scene, ortho);
+})();
+</script>
+</body>
+</html>
